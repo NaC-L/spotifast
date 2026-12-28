@@ -1462,6 +1462,17 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             "friends" => {
                 app.show_friends_panel = true;
                 app.friends = Loadable::Loaded(demo_friends());
+                // Ana listens too, so only the others are listed without a song.
+                app.followed_people = Loadable::Loaded(
+                    ["Ana", "Juniper", "Oskar", "Priya"]
+                        .map(|name| crate::session_reads::ProfileEntry {
+                            page: Page::User(name.to_lowercase()),
+                            name: name.into(),
+                            image: None,
+                        })
+                        .into(),
+                );
+                app.find_idle_friends();
             }
             "playing-next" => {
                 app.show_queue_panel = true;

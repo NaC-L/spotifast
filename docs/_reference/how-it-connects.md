@@ -95,7 +95,9 @@ Spotifast uses separate credentials for Web API access and local playback:
    The **Listening activity** panel also needs this session. While the panel
    is open, and only then, the session reads Spotify's private
    `listening-activity/v1/feed` every 15 seconds through librespot's
-   spclient, then reads the songs' details in one batched request. Friends' names, avatars and playlist names
+   spclient, then reads the songs' details in one batched request. It reads
+   the people the account follows when the panel opens and every five minutes
+   after. Friends' names, avatars and playlist names
    are read once per run and kept in memory. Nothing from the panel is written
    to disk or logged. If the feed fails, the session's older
    `presence-view/v1/buddylist` stands in.

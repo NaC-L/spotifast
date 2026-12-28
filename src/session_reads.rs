@@ -1651,6 +1651,29 @@ fn profile_people(bytes: &[u8]) -> Option<Vec<ProfileEntry>> {
     profile_entries(&json, "profiles", true)
 }
 
+/// The people the session's account follows, by name. Artists it follows
+/// are left out.
+pub async fn followed_people(session: &Session) -> anyhow::Result<Vec<ProfileEntry>> {
+    let id = crate::link::encode_user_id(&session.username());
+    let bytes = session
+        .spclient()
+        .get_user_following(&id)
+        .await
+        // The kind alone: the whole error can name the person.
+        .map_err(|error| {
+            anyhow::anyhow!("Spotify could not list who you follow ({}).", error.kind)
+        })?;
+    let entries = profile_people(&bytes)
+        .ok_or_else(|| anyhow::anyhow!("Spotify could not list who you follow."))?;
+    Ok(people_by_name(entries))
+}
+
+fn people_by_name(mut entries: Vec<ProfileEntry>) -> Vec<ProfileEntry> {
+    entries.retain(|entry| matches!(entry.page, crate::model::Page::User(_)));
+    entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
+    entries
+}
+
 /// A reference up to its second colon, such as `spotify:mosaic`. One
 /// without a colon has no scheme to name, and is not logged whole.
 fn reference_scheme(reference: &str) -> &str {
@@ -3321,6 +3344,18 @@ mod tests {
             Some("2023-11-14T22:13:20Z")
         );
         assert_eq!(iso8601(0), None, "never recorded");
+    }
+
+    #[test]
+    fn followed_people_leave_out_artists_and_sort_by_name() {
+        let answer = serde_json::json!({"profiles":[
+            {"uri":"spotify:user:z","name":"zoe"},
+            {"uri":"spotify:artist:abc","name":"Band"},
+            {"uri":"spotify:user:b","name":"Ben"},
+            {"uri":"spotify:user:a","name":"ana"}]});
+        let people = people_by_name(profile_people(answer.to_string().as_bytes()).unwrap());
+        let names: Vec<&str> = people.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["ana", "Ben", "zoe"]);
     }
 
     #[test]

@@ -54,6 +54,9 @@ const REMOTE_POLL_UNSEEN: Duration = Duration::from_secs(30);
 const REMOTE_FRESH: Duration = Duration::from_secs(90);
 /// How often the open Friend activity panel asks for news.
 const FRIENDS_POLL: Duration = Duration::from_secs(15);
+/// How often the open panel reads who the account follows, which changes
+/// far less than what they play.
+const FOLLOWED_POLL: Duration = Duration::from_secs(300);
 const DEVICES_FRESH: Duration = Duration::from_secs(12);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(280);
 /// Spotify's search answers offsets up to 1000 and no further.
@@ -1051,6 +1054,12 @@ pub struct App {
     pub friends: Loadable<Vec<crate::session_reads::FriendActivity>>,
     friends_in_flight: bool,
     friends_fetched_at: Option<Instant>,
+    /// The people the account follows, whether or not they listen.
+    pub followed_people: Loadable<Vec<crate::session_reads::ProfileEntry>>,
+    /// Which of `followed_people` have no entry in `friends`.
+    pub idle_friends: Vec<usize>,
+    followed_in_flight: bool,
+    followed_fetched_at: Option<Instant>,
     /// Bumped when the account changes, so an answer for the last one is
     /// dropped.
     friends_generation: u64,
@@ -1889,6 +1898,10 @@ impl App {
             friends: Loadable::NotLoaded,
             friends_in_flight: false,
             friends_fetched_at: None,
+            followed_people: Loadable::NotLoaded,
+            idle_friends: Vec::new(),
+            followed_in_flight: false,
+            followed_fetched_at: None,
             friends_generation: 0,
             lyrics_fullscreen: None,
             lyrics_fullscreen_seen: false,
@@ -3972,6 +3985,9 @@ impl App {
                         }
                     }
                 }
+                Event::FollowedPeople { generation, result } => {
+                    self.receive_followed_people(generation, result);
+                }
                 Event::FriendActivity { generation, result } => {
                     self.receive_friends(generation, result)
                 }
@@ -4473,7 +4489,9 @@ impl App {
                         if self.show_friends_panel {
                             self.friends_generation += 1;
                             self.friends_in_flight = false;
+                            self.followed_in_flight = false;
                             self.refresh_friends();
+                            self.refresh_followed_people();
                         }
                         if matches!(self.lyrics, Loadable::Loaded(None) | Loadable::Failed(_)) {
                             self.lyrics = Loadable::NotLoaded;
@@ -4807,6 +4825,10 @@ impl App {
         self.friends_in_flight = false;
         self.friends_fetched_at = None;
         self.friends_generation += 1;
+        self.followed_people = Loadable::NotLoaded;
+        self.idle_friends.clear();
+        self.followed_in_flight = false;
+        self.followed_fetched_at = None;
         // Answers still on their way belong to the signed-out account's
         // Home.
         self.home = HomeData {
@@ -5539,13 +5561,74 @@ impl App {
         self.friends_in_flight = false;
         self.friends_fetched_at = Some(Instant::now());
         match result {
-            Ok(friends) => self.friends = Loadable::Loaded(friends),
+            Ok(friends) => {
+                self.friends = Loadable::Loaded(friends);
+                self.find_idle_friends();
+            }
             Err(error) => {
                 if !matches!(self.friends, Loadable::Loaded(_)) {
                     self.friends = Loadable::Failed(error);
                 }
             }
         }
+    }
+
+    /// Asks who the account follows, unless an answer is on the way.
+    fn refresh_followed_people(&mut self) {
+        if self.followed_in_flight {
+            return;
+        }
+        self.followed_in_flight = true;
+        if !matches!(self.followed_people, Loadable::Loaded(_)) {
+            self.followed_people = Loadable::Loading;
+        }
+        self.backend
+            .send(Command::FollowedPeople(self.friends_generation));
+    }
+
+    /// A failed refresh keeps the people already shown.
+    fn receive_followed_people(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<crate::session_reads::ProfileEntry>, String>,
+    ) {
+        if generation != self.friends_generation {
+            return;
+        }
+        self.followed_in_flight = false;
+        self.followed_fetched_at = Some(Instant::now());
+        match result {
+            Ok(people) => {
+                self.followed_people = Loadable::Loaded(people);
+                self.find_idle_friends();
+            }
+            Err(error) => {
+                if !matches!(self.followed_people, Loadable::Loaded(_)) {
+                    self.followed_people = Loadable::Failed(error);
+                }
+            }
+        }
+    }
+
+    /// Works out who the panel lists without a song, once per answer
+    /// rather than every frame.
+    pub(crate) fn find_idle_friends(&mut self) {
+        let active: HashSet<Page> = self
+            .friends
+            .get()
+            .into_iter()
+            .flatten()
+            .filter_map(|friend| Page::from_uri(&friend.user_uri))
+            .collect();
+        self.idle_friends = self
+            .followed_people
+            .get()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, person)| !active.contains(&person.page))
+            .map(|(index, _)| index)
+            .collect();
     }
 
     /// LRCLIB's outages come in short bursts, so a failure stays "looking"
@@ -5808,6 +5891,20 @@ impl App {
                         ctx.request_repaint_after(FRIENDS_POLL - elapsed);
                     }
                     _ => self.refresh_friends(),
+                }
+            }
+            // The activity poll above already wakes the panel often enough.
+            if self.show_friends_panel && !self.followed_in_flight {
+                let wait = if matches!(self.followed_people, Loadable::Loaded(_)) {
+                    FOLLOWED_POLL
+                } else {
+                    FRIENDS_POLL
+                };
+                if self
+                    .followed_fetched_at
+                    .is_none_or(|at| at.elapsed() >= wait)
+                {
+                    self.refresh_followed_people();
                 }
             }
             if let Some(due) = self.liked_recheck_at {
@@ -17129,6 +17226,7 @@ impl App {
                     self.show_queue_panel = false;
                     self.show_lyrics_panel = false;
                     self.refresh_friends();
+                    self.refresh_followed_people();
                 }
             }
             Action::SetLyricsFullscreen(fullscreen) => {
@@ -34311,6 +34409,50 @@ mod tests {
         app.receive_friends(app.friends_generation, Err("offline".into()));
         assert_eq!(app.friends.get(), Some(&vec![friend]));
         assert!(!app.friends_in_flight);
+        app.backend.shutdown();
+    }
+
+    /// People without a song are listed apart from those with one, whichever
+    /// answer comes first, and never for the next account.
+    #[test]
+    fn followed_people_without_activity_are_idle() {
+        let mut app = test_app("friends-idle");
+        let person = |id: &str| crate::session_reads::ProfileEntry {
+            page: Page::from_uri(&format!("spotify:user:{id}")).unwrap(),
+            name: id.into(),
+            image: None,
+        };
+        let friend = crate::session_reads::FriendActivity {
+            user_uri: "spotify:user:zo%C3%A9".into(),
+            user_name: "Zoé".into(),
+            image_url: None,
+            timestamp_ms: 1,
+            playing: false,
+            track_uri: "spotify:track:1".into(),
+            track_name: "Song".into(),
+            artist_uri: None,
+            artist_name: "Band".into(),
+            album_uri: None,
+            cover_url: None,
+            context_uri: None,
+            context_name: None,
+        };
+        app.refresh_followed_people();
+        assert!(app.followed_people.is_loading());
+        let asked = app.friends_generation;
+        let people = vec![person("ann"), person("zo%C3%A9")];
+        app.receive_followed_people(asked, Ok(people.clone()));
+        assert_eq!(app.idle_friends, [0, 1]);
+        app.receive_friends(asked, Ok(vec![friend]));
+        assert_eq!(app.idle_friends, [0]);
+        app.receive_followed_people(asked, Err("offline".into()));
+        assert_eq!(app.followed_people.get(), Some(&people));
+        app.receive_friends(asked, Ok(Vec::new()));
+        assert_eq!(app.idle_friends, [0, 1]);
+        app.reset_data();
+        app.receive_followed_people(asked, Ok(people));
+        assert_eq!(app.followed_people, Loadable::NotLoaded);
+        assert!(app.idle_friends.is_empty());
         app.backend.shutdown();
     }
 

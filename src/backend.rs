@@ -1005,6 +1005,8 @@ pub enum Command {
     /// Read what friends are listening to through the streaming session,
     /// for the app's request generation.
     FriendActivity(u64),
+    /// Read the people the account follows, for the same generation.
+    FollowedPeople(u64),
     Profile(String, u64),
     LoadLikedSongsCache {
         generation: u64,
@@ -1233,6 +1235,11 @@ pub enum Event {
     FriendActivity {
         generation: u64,
         result: Result<Vec<session_reads::FriendActivity>, String>,
+    },
+    /// The people the account follows, or why they could not be read.
+    FollowedPeople {
+        generation: u64,
+        result: Result<Vec<session_reads::ProfileEntry>, String>,
     },
     /// A user id resolved to a display name and avatar (each `None` when
     /// nothing answers).
@@ -3158,6 +3165,7 @@ impl Worker {
                 Command::PlayCounts { uri, generation } => self.fetch_play_counts(uri, generation),
                 Command::Profile(id, generation) => self.fetch_profile(id, generation),
                 Command::FriendActivity(generation) => self.fetch_friend_activity(generation),
+                Command::FollowedPeople(generation) => self.fetch_followed_people(generation),
                 Command::LoadLikedSongsCache { generation } => {
                     if let Some(account) = self.api.account() {
                         let account_id = account.as_str().to_string();
@@ -5535,6 +5543,39 @@ impl Worker {
                     result.unwrap_or_else(|_| Err("Spotify took too long to answer.".into()))
                 }
             };
+            send(result);
+        });
+    }
+
+    /// Reads who the account follows over the streaming session.
+    fn fetch_followed_people(&self, generation: u64) {
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        let send = move |result| {
+            let _ = events.send(Event::FollowedPeople { generation, result });
+            waker.wake();
+        };
+        let Some(engine) = self.engine.clone() else {
+            send(Err(PROFILE_NO_SESSION.into()));
+            return;
+        };
+        let mut cancelled = self.session.subscribe();
+        tokio::spawn(async move {
+            let read = tokio::time::timeout(
+                Duration::from_secs(15),
+                session_reads::followed_people(engine.session()),
+            );
+            let result = tokio::select! {
+                biased;
+                _ = cancelled.changed() => Err(PROFILE_NO_SESSION.into()),
+                result = read => match result {
+                    Ok(result) => result.map_err(|error| error.to_string()),
+                    Err(_) => Err("Spotify took too long to answer.".into()),
+                },
+            };
+            if let Err(error) = &result {
+                log::warn!("followed people not read: {error}");
+            }
             send(result);
         });
     }

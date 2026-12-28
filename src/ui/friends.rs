@@ -1,11 +1,12 @@
-//! What friends are listening to, in the right panel.
+//! What friends are listening to, and everyone else the listener follows,
+//! in the right panel.
 
 use egui::{Frame, Margin, Sense, Vec2};
 
 use crate::app::App;
 use crate::i18n::gettext;
 use crate::model::{Action, Loadable, Page};
-use crate::session_reads::FriendActivity;
+use crate::session_reads::{FriendActivity, ProfileEntry};
 use crate::theme::{self, Icon, Palette};
 
 use super::widgets;
@@ -122,6 +123,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                 );
             });
         }
+        // Nobody plays anything, but the people below can still be opened.
+        Loadable::Loaded(friends)
+            if friends.is_empty()
+                && (!app.idle_friends.is_empty() || app.followed_people.is_loading()) => {}
         Loadable::Loaded(friends) if friends.is_empty() => widgets::empty_state(
             ui,
             &palette,
@@ -152,6 +157,111 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
             app.actions.extend(picked);
         }
     }
+    let picked = idle_people(app, ui, &palette);
+    app.actions.extend(picked);
+}
+
+/// Everyone the listener follows who has no song above. Each opens their
+/// profile.
+fn idle_people(app: &App, ui: &mut egui::Ui, palette: &Palette) -> Option<Action> {
+    let people = match &app.followed_people {
+        Loadable::Loaded(people) => people,
+        Loadable::Loading if app.friends.get().is_some() => {
+            widgets::loading_row(ui, palette, app.locale);
+            return None;
+        }
+        // Without activity either, the panel already says what is wrong.
+        Loadable::Failed(error) if app.friends.get().is_some() => {
+            idle_heading(app, ui, palette);
+            theme::text(
+                ui,
+                widgets::sanitize_error_message(error, app.locale),
+                theme::regular(13.0),
+                palette.secondary,
+            );
+            return None;
+        }
+        _ => return None,
+    };
+    let mut picked = None;
+    let mut headed = false;
+    for person in app.idle_friends.iter().filter_map(|&at| people.get(at)) {
+        // Someone just unfollowed leaves before the next read says so.
+        if let Page::User(id) = &person.page
+            && app.is_saved(&format!("spotify:user:{id}")) == Some(false)
+        {
+            continue;
+        }
+        if !headed {
+            idle_heading(app, ui, palette);
+            headed = true;
+        }
+        if idle_row(app, ui, palette, person) {
+            picked = Some(Action::Open(person.page.clone()));
+        }
+    }
+    picked
+}
+
+fn idle_heading(app: &App, ui: &mut egui::Ui, palette: &Palette) {
+    ui.horizontal(|ui| {
+        ui.add_space(f32::from(TITLE_INSET));
+        theme::text(
+            ui,
+            gettext(app.locale, "Following"),
+            theme::bold(13.5),
+            palette.text,
+        );
+    });
+    ui.add_space(6.0);
+}
+
+/// An avatar and a name; whether the row was clicked.
+fn idle_row(app: &App, ui: &mut egui::Ui, palette: &Palette, person: &ProfileEntry) -> bool {
+    let size = Vec2::new(ui.available_width(), AVATAR + 8.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response.clicked();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &person.name)
+    });
+    let avatar = egui::Rect::from_center_size(
+        egui::pos2(
+            rect.left() + f32::from(TITLE_INSET) + AVATAR / 2.0,
+            rect.center().y,
+        ),
+        Vec2::splat(AVATAR),
+    );
+    widgets::paint_cover(
+        ui,
+        palette,
+        person.image.as_deref(),
+        avatar,
+        AVATAR / 2.0,
+        Icon::User,
+        Some(app.backend.art()),
+    );
+    let color = if response.hovered() || response.has_focus() {
+        palette.text
+    } else {
+        palette.secondary
+    };
+    let left = avatar.right() + 12.0;
+    let galley = crate::bidi::layout(
+        ui.painter(),
+        &person.name,
+        theme::semibold(13.5),
+        color,
+        (rect.right() - f32::from(CLOSE_GLYPH_INSET) - left).max(0.0),
+        1,
+        None,
+    );
+    let at = egui::pos2(left, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, color);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 /// A friend's avatar beside their name, the song, and where it plays from.

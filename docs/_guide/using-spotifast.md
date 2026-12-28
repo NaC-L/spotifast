@@ -817,6 +817,9 @@ play their song, or to pause it when that song is already playing here. The song
 album, the artist opens their page, and the line below opens the playlist,
 album or artist it plays from.
 
+**Following**, below them, lists everyone else you follow who has no recent
+activity. Select a person to open their profile.
+
 The panel needs playback on this computer, since only that session can read
 it. In a very narrow window the people button gives way so the playback
 controls keep their room; widen the window to bring it back.
